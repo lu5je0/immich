@@ -13,6 +13,7 @@ import 'package:immich_mobile/domain/models/settings_key.dart';
 import 'package:immich_mobile/domain/services/background_worker.service.dart';
 import 'package:immich_mobile/domain/services/hash.service.dart';
 import 'package:immich_mobile/domain/services/local_sync.service.dart';
+import 'package:immich_mobile/domain/services/sync_linked_album.service.dart';
 import 'package:immich_mobile/domain/services/sync_stream.service.dart';
 import 'package:immich_mobile/infrastructure/repositories/settings.repository.dart';
 import 'package:immich_mobile/providers/infrastructure/sync.provider.dart';
@@ -30,17 +31,23 @@ class MockLocalSyncService extends Mock implements LocalSyncService {}
 
 class MockSyncStreamService extends Mock implements SyncStreamService {}
 
+class MockSyncLinkedAlbumService extends Mock implements SyncLinkedAlbumService {}
+
 class MockHashService extends Mock implements HashService {}
 
 void main() {
   late BackgroundWorkerBgService sut;
   late MockSyncStreamService mockRemoteSyncService;
+  late MockSyncLinkedAlbumService mockLinkedAlbumService;
+  late MockForegroundUploadService mockForegroundUploadService;
   late MockBackgroundUploadService mockBackgroundUploadService;
   late Drift db;
 
   setUpAll(() async {
     TestWidgetsFlutterBinding.ensureInitialized();
     debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    registerFallbackValue(Completer<void>());
+    registerFallbackValue(const UploadCallbacks());
 
     db = Drift(drift.DatabaseConnection(NativeDatabase.memory(), closeStreamsSynchronously: true));
     await SettingsRepository.ensureInitialized(db);
@@ -57,6 +64,8 @@ void main() {
     final mockHashService = MockHashService();
     final mockUserService = MockUserService();
     mockRemoteSyncService = MockSyncStreamService();
+    mockLinkedAlbumService = MockSyncLinkedAlbumService();
+    mockForegroundUploadService = MockForegroundUploadService();
     mockBackgroundUploadService = MockBackgroundUploadService();
 
     when(() => mockLocalSyncService.sync()).thenAnswer((_) async {});
@@ -73,12 +82,86 @@ void main() {
       overrides: [
         localSyncServiceProvider.overrideWithValue(mockLocalSyncService),
         syncStreamServiceProvider.overrideWithValue(mockRemoteSyncService),
+        syncLinkedAlbumServiceProvider.overrideWithValue(mockLinkedAlbumService),
         hashServiceProvider.overrideWithValue(mockHashService),
         currentUserProvider.overrideWith((ref) => CurrentUserProvider(mockUserService)),
-        foregroundUploadServiceProvider.overrideWithValue(MockForegroundUploadService()),
+        foregroundUploadServiceProvider.overrideWithValue(mockForegroundUploadService),
         backgroundUploadServiceProvider.overrideWithValue(mockBackgroundUploadService),
       ],
     );
+  });
+
+  group('onAndroidUpload', () {
+    setUp(() async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      await SettingsRepository.instance.write(SettingsKey.backupSyncAlbums, true);
+      when(
+        () => mockLinkedAlbumService.syncLinkedAlbums(UserStub.admin.id, cancellation: any(named: 'cancellation')),
+      ).thenAnswer((_) async {});
+    });
+
+    tearDown(() async {
+      await SettingsRepository.instance.write(SettingsKey.backupSyncAlbums, false);
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    });
+
+    void stubUpload({required bool uploadsPhoto}) {
+      when(
+        () => mockForegroundUploadService.uploadCandidates(
+          UserStub.admin.id,
+          any(),
+          callbacks: any(named: 'callbacks'),
+          useSequentialUpload: true,
+        ),
+      ).thenAnswer((invocation) async {
+        if (uploadsPhoto) {
+          final callbacks = invocation.namedArguments[#callbacks] as UploadCallbacks;
+          callbacks.onSuccess?.call('local', 'remote');
+        }
+      });
+    }
+
+    test('refreshes the remote assets after uploading and then syncs albums', () async {
+      when(() => mockRemoteSyncService.sync()).thenAnswer((_) async => true);
+      stubUpload(uploadsPhoto: true);
+
+      expect(await sut.onAndroidUpload(null), isFalse);
+
+      verifyInOrder([
+        () => mockRemoteSyncService.sync(),
+        () => mockForegroundUploadService.uploadCandidates(
+          UserStub.admin.id,
+          any(),
+          callbacks: any(named: 'callbacks'),
+          useSequentialUpload: true,
+        ),
+        () => mockRemoteSyncService.sync(),
+        () => mockLinkedAlbumService.syncLinkedAlbums(UserStub.admin.id, cancellation: any(named: 'cancellation')),
+      ]);
+    });
+
+    test('syncs pending album additions with no new uploads', () async {
+      when(() => mockRemoteSyncService.sync()).thenAnswer((_) async => true);
+      stubUpload(uploadsPhoto: false);
+
+      expect(await sut.onAndroidUpload(null), isFalse);
+
+      verify(() => mockRemoteSyncService.sync()).called(1);
+      verify(
+        () => mockLinkedAlbumService.syncLinkedAlbums(UserStub.admin.id, cancellation: any(named: 'cancellation')),
+      ).called(1);
+    });
+
+    test('requests a retry when the post-upload refresh fails', () async {
+      var syncCalls = 0;
+      when(() => mockRemoteSyncService.sync()).thenAnswer((_) async => syncCalls++ == 0);
+      stubUpload(uploadsPhoto: true);
+
+      expect(await sut.onAndroidUpload(null), isTrue);
+
+      verify(() => mockRemoteSyncService.sync()).called(2);
+      verifyNever(() => mockLinkedAlbumService.syncLinkedAlbums(any(), cancellation: any(named: 'cancellation')));
+    });
   });
 
   group('onIosUpload', () {

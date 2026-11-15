@@ -10,6 +10,7 @@ import 'package:immich_mobile/data/store.dart';
 import 'package:immich_mobile/domain/services/hash.service.dart';
 import 'package:immich_mobile/domain/services/local_sync.service.dart';
 import 'package:immich_mobile/domain/services/log.service.dart';
+import 'package:immich_mobile/domain/services/sync_linked_album.service.dart';
 import 'package:immich_mobile/domain/services/sync_stream.service.dart';
 // ignore: library_prefixes
 import 'package:immich_mobile/entities/store.entity.dart' as dbStore;
@@ -198,18 +199,44 @@ class BackgroundWorkerBgService extends BackgroundWorkerFlutterApi {
         return true;
       }
 
-      final backupFuture = _handleBackup(remoteSync: Future.value(true));
       Timer? cancelTimer;
       if (backupTimeout != null) {
         cancelTimer = Timer(backupTimeout, () {
           if (!_cancellationToken.isCompleted) {
-            _logger.warning("$debugLabel timed out after ${backupTimeout.inMinutes}m, cancelling backup");
+            _logger.warning(
+              "$debugLabel timed out after ${backupTimeout.inMinutes}m, cancelling upload and album sync",
+            );
             _cancellationToken.complete();
           }
         });
       }
       try {
-        return await backupFuture;
+        var uploaded = false;
+        final needsRetry = await _handleBackup(remoteSync: Future.value(true), onUploaded: () => uploaded = true);
+        if (_cancellationToken.isCompleted) {
+          return true;
+        }
+
+        final ref = _ref;
+        if (ref == null || !SettingsRepository.instance.appConfig.backup.syncAlbums) {
+          return needsRetry;
+        }
+        final user = ref.read(currentUserProvider);
+        if (user == null) {
+          return needsRetry;
+        }
+
+        // Album matching uses the remote assets in the local database. The sync
+        // before backup already fetched anything left from a previous run.
+        if (uploaded && !await _remoteSyncService.sync()) {
+          return true;
+        }
+        if (_cancellationToken.isCompleted) {
+          return true;
+        }
+
+        await ref.read(syncLinkedAlbumServiceProvider).syncLinkedAlbums(user.id, cancellation: _cancellationToken);
+        return needsRetry || _cancellationToken.isCompleted;
       } finally {
         cancelTimer?.cancel();
       }
@@ -275,7 +302,7 @@ class BackgroundWorkerBgService extends BackgroundWorkerFlutterApi {
     }
   }
 
-  Future<bool> _handleBackup({required Future<bool> remoteSync}) async {
+  Future<bool> _handleBackup({required Future<bool> remoteSync, VoidCallback? onUploaded}) async {
     final needsRetry = await runZonedGuarded(() async {
       if (_isCleanedUp) {
         return false;
@@ -302,7 +329,10 @@ class BackgroundWorkerBgService extends BackgroundWorkerFlutterApi {
       await uploadService?.uploadCandidates(
         currentUser.id,
         _cancellationToken,
-        callbacks: UploadCallbacks(onError: (_, _) => failed++),
+        callbacks: UploadCallbacks(
+          onSuccess: onUploaded == null ? null : (_, _) => onUploaded(),
+          onError: (_, _) => failed++,
+        ),
         useSequentialUpload: true,
       );
       _logger.info("Background backup finished, $failed uploads failed");
