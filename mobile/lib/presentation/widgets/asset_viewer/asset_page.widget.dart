@@ -68,6 +68,7 @@ class _AssetPageState extends ConsumerState<AssetPage> {
   Drag? _drag;
 
   BaseAsset? _asset;
+  int _assetLoadGeneration = 0;
 
   bool _hdrSuspended = false;
   Timer? _hdrResumeTimer;
@@ -84,7 +85,7 @@ class _AssetPageState extends ConsumerState<AssetPage> {
   void initState() {
     super.initState();
     _eventSubscription = EventStream.shared.listen(_onEvent);
-    _asset = ref.read(timelineServiceProvider).getAssetSafe(widget.index);
+    _asset = _readAsset();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scrollController.hasClients) {
         return;
@@ -100,8 +101,28 @@ class _AssetPageState extends ConsumerState<AssetPage> {
   void didUpdateWidget(AssetPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.index != widget.index) {
-      _asset = ref.read(timelineServiceProvider).getAssetSafe(widget.index);
+      _asset = _readAsset();
     }
+  }
+
+  BaseAsset? _readAsset() {
+    final generation = ++_assetLoadGeneration;
+    final timeline = ref.read(timelineServiceProvider);
+    final index = widget.index;
+    final cached = timeline.getAssetSafe(index);
+    if (cached != null) {
+      return cached;
+    }
+
+    // A page can be built before the timeline has loaded its part of the buffer.
+    unawaited(
+      timeline.getAssetAsync(index).then((asset) {
+        if (mounted && generation == _assetLoadGeneration && asset != null) {
+          setState(() => _asset = asset);
+        }
+      }),
+    );
+    return null;
   }
 
   @override
@@ -166,7 +187,7 @@ class _AssetPageState extends ConsumerState<AssetPage> {
       case ViewerShowDetailsEvent():
         _showDetails();
       case TimelineReloadEvent():
-        final asset = ref.read(timelineServiceProvider).getAssetSafe(widget.index);
+        final asset = _readAsset();
         if (asset != _asset) {
           _isZoomed = false;
           _viewer.setZoomed(false);
