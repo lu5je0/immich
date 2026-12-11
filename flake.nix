@@ -1,7 +1,7 @@
 {
   description = "Immich Android mobile development environment";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
   outputs =
     { nixpkgs, ... }:
@@ -97,9 +97,7 @@
             androidPath="$binDir:$androidPath"
           done
 
-          # open-api/bin/generate-dart-sdk.sh calls `openapi-generator-cli`. nixpkgs
-          # only carries 7.22.0 while open-api/openapitools.json pins 7.25.0, so run
-          # the pinned release through npx instead (fetched on first use).
+          # Run the OpenAPI generator version pinned in open-api/openapitools.json.
           openapiBin="$(mktemp -d)"
           cat > "$openapiBin/openapi-generator-cli" <<'SHIM'
           #!/usr/bin/env bash

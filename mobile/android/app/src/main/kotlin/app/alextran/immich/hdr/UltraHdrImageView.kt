@@ -31,9 +31,8 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.min
 
-private const val FADE_IN_MS = 150L
-private const val GAIN_RAMP_MS = 800L
-private const val GAIN_RAMP_DELAY_MS = 100L
+private const val GAIN_RAMP_DELAY_MS = 50L
+private const val GAIN_RAMP_MS = 550L
 private const val MAX_TEXTURE_DIM = 4096
 private const val MAX_BITMAP_CACHE_BYTES = 96 * 1024 * 1024
 private const val MAX_SCALE = 8f
@@ -197,7 +196,8 @@ class HdrOverlayLayout(context: Context) : FrameLayout(context) {
       // Per-photo gradual brightening via the photo's own gainmap ratios.
       zoomView.startGainRamp()
     }
-    zoomView.animate().alpha(1f).setDuration(FADE_IN_MS).start()
+    // The fade reaches full opacity as the gain map starts brightening.
+    zoomView.animate().alpha(1f).setDuration(GAIN_RAMP_DELAY_MS).start()
   }
 
   private fun releaseHdrIfNeeded() {
