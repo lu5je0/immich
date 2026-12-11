@@ -53,6 +53,7 @@ class PhotoViewGestureDetector extends StatelessWidget {
 
     final Axis? axis = scope?.axis;
     final touchSlopFactor = scope?.touchSlopFactor ?? 2;
+    final panOnlyWhenZoomed = scope?.panOnlyWhenZoomed ?? false;
 
     final Map<Type, GestureRecognizerFactory> gestures = <Type, GestureRecognizerFactory>{};
 
@@ -100,7 +101,8 @@ class PhotoViewGestureDetector extends StatelessWidget {
           ..onStart = onScaleStart
           ..onUpdate = onScaleUpdate
           ..onEnd = onScaleEnd
-          ..disableScaleGestures = disableScaleGestures;
+          ..disableScaleGestures = disableScaleGestures
+          ..panOnlyWhenZoomed = panOnlyWhenZoomed;
       },
     );
 
@@ -127,6 +129,12 @@ class PhotoViewGestureRecognizer extends ScaleGestureRecognizer {
   final Axis? validateAxis;
   final double touchSlopFactor;
   bool disableScaleGestures;
+  bool panOnlyWhenZoomed = false;
+
+  bool get _canPan {
+    final detector = hitDetector;
+    return !panOnlyWhenZoomed || detector == null || detector.scale > detector.scaleBoundaries.initialScale;
+  }
 
   Map<int, Offset> _pointerLocations = <int, Offset>{};
 
@@ -136,6 +144,13 @@ class PhotoViewGestureRecognizer extends ScaleGestureRecognizer {
   double? _currentSpan;
 
   bool ready = true;
+
+  @override
+  void resolve(GestureDisposition disposition) {
+    if (disposition != GestureDisposition.accepted || pointerCount > 1 || _canPan) {
+      super.resolve(disposition);
+    }
+  }
 
   @override
   void addAllowedPointer(PointerDownEvent event) {
@@ -211,7 +226,7 @@ class PhotoViewGestureRecognizer extends ScaleGestureRecognizer {
         ? hitDetector!.shouldMove(move, Axis.horizontal)
         : hitDetector!.shouldMove(move, Axis.vertical);
 
-    if (shouldMove || _pointerLocations.keys.length > 1) {
+    if ((shouldMove && _canPan) || _pointerLocations.length > 1) {
       final double spanDelta = (_currentSpan! - _initialSpan!).abs();
       final double focalPointDelta = (_currentFocalPoint! - _initialFocalPoint!).distance;
       // warning: do not compare `focalPointDelta` to `kPanSlop`
@@ -244,7 +259,13 @@ class PhotoViewGestureRecognizer extends ScaleGestureRecognizer {
 /// );
 /// ```
 class PhotoViewGestureDetectorScope extends InheritedWidget {
-  const PhotoViewGestureDetectorScope({super.key, this.axis, this.touchSlopFactor = .2, required super.child});
+  const PhotoViewGestureDetectorScope({
+    super.key,
+    this.axis,
+    this.touchSlopFactor = .2,
+    this.panOnlyWhenZoomed = false,
+    required super.child,
+  });
 
   static PhotoViewGestureDetectorScope? of(BuildContext context) {
     final PhotoViewGestureDetectorScope? scope = context
@@ -253,6 +274,7 @@ class PhotoViewGestureDetectorScope extends InheritedWidget {
   }
 
   final Axis? axis;
+  final bool panOnlyWhenZoomed;
 
   // in [0, 1[
   // 0: most reactive but will not let tap recognizers accept gestures
@@ -262,7 +284,9 @@ class PhotoViewGestureDetectorScope extends InheritedWidget {
 
   @override
   bool updateShouldNotify(PhotoViewGestureDetectorScope oldWidget) {
-    return axis != oldWidget.axis && touchSlopFactor != oldWidget.touchSlopFactor;
+    return axis != oldWidget.axis ||
+        touchSlopFactor != oldWidget.touchSlopFactor ||
+        panOnlyWhenZoomed != oldWidget.panOnlyWhenZoomed;
   }
 }
 

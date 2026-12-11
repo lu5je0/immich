@@ -46,25 +46,24 @@ class NativeVideoViewerState extends ConsumerState<NativeVideoViewer> with Widge
 
   NativeVideoPlayerController? _controller;
   @visibleForTesting
-  late final Future<VideoSource?> videoSource;
+  late final Future<VideoSource?> videoSource = _createSource();
   Timer? _loadTimer;
   bool _isVideoReady = false;
   bool _shouldPlayOnForeground = true;
-  // The player's platform view (hybrid composition, one VirtualDisplay each) is
-  // expensive to composite per frame and to create/destroy, so it is only mounted
-  // once the page has settled as current; swipes run without any platform view.
   bool _mountPlayerView = false;
+  int _playerGeneration = 0;
 
   VideoPlayerNotifier get _notifier => ref.read(videoPlayerProvider(widget.asset.id).notifier);
+  bool get _canMountPlayer => widget.isCurrent && !ref.read(viewerPageScrollingProvider);
+
+  bool _isActiveController(NativeVideoPlayerController controller) =>
+      mounted && _controller == controller && _mountPlayerView && _canMountPlayer;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    videoSource = _createSource();
-    if (widget.isCurrent) {
-      _scheduleMount();
-    }
+    _scheduleMount();
   }
 
   @override
@@ -76,7 +75,6 @@ class NativeVideoViewerState extends ConsumerState<NativeVideoViewer> with Widge
     }
 
     if (!widget.isCurrent) {
-      _loadTimer?.cancel();
       unawaited(_notifier.pause());
       _unmountPlayer();
       return;
@@ -86,26 +84,25 @@ class NativeVideoViewerState extends ConsumerState<NativeVideoViewer> with Widge
     _scheduleMount();
   }
 
-  // Mounts the platform view a beat after the page settles, so its VirtualDisplay
-  // creation never lands on a swipe frame.
+  // Platform view creation is expensive, so wait for the current page to settle.
   void _scheduleMount() {
-    if (_mountPlayerView) {
+    if (_mountPlayerView || !_canMountPlayer) {
       return;
     }
     _loadTimer?.cancel();
     _loadTimer = Timer(const Duration(milliseconds: 200), () {
-      if (mounted && widget.isCurrent && !_mountPlayerView) {
+      if (mounted && _canMountPlayer && !_mountPlayerView) {
         setState(() => _mountPlayerView = true);
       }
     });
   }
 
-  // Releases the player (and its VirtualDisplay); playback status and position
-  // survive in the provider and are restored when the view is remounted.
   void _unmountPlayer() {
+    _loadTimer?.cancel();
     if (!_mountPlayerView) {
       return;
     }
+    _playerGeneration++;
     _removeListeners();
     _notifier.detachController();
     _controller = null;
@@ -251,7 +248,8 @@ class NativeVideoViewerState extends ConsumerState<NativeVideoViewer> with Widge
   }
 
   Future<void> _onPlaybackReady() async {
-    if (!mounted || !widget.isCurrent) {
+    final controller = _controller;
+    if (controller == null || !_isActiveController(controller)) {
       return;
     }
 
@@ -270,15 +268,15 @@ class NativeVideoViewerState extends ConsumerState<NativeVideoViewer> with Widge
     // provider; restore them on the freshly created player.
     await _notifier.restorePosition();
 
-    if (ref.read(assetViewerProvider).showingDetails) {
+    if (!_isActiveController(controller) || ref.read(assetViewerProvider).showingDetails) {
       return;
     }
 
-    final resumePlayback = _notifier.wasHeldPlaying;
+    final wasHeld = _notifier.isHeld;
     _notifier.release();
 
     final autoPlayVideo = ref.read(appConfigProvider).viewer.autoPlayVideo;
-    if (!resumePlayback && (autoPlayVideo || widget.asset.isMotionPhoto)) {
+    if (!wasHeld && (autoPlayVideo || widget.asset.isMotionPhoto)) {
       await _notifier.play();
     }
   }
@@ -318,26 +316,28 @@ class NativeVideoViewerState extends ConsumerState<NativeVideoViewer> with Widge
 
   Future<void> _loadVideo() async {
     final nc = _controller;
-    if (nc == null || nc.videoSource != null || !mounted) {
+    if (nc == null || nc.videoSource != null || !_isActiveController(nc)) {
       return;
     }
 
     final source = await videoSource;
-    if (source == null || !mounted) {
+    if (source == null || !_isActiveController(nc)) {
       return;
     }
 
     // Grab refs to prevent reading after dispose
-    final loopVideo = widget.loopOverride ?? ref.read(appConfigProvider).viewer.loopVideo;
+    final loopVideo =
+        !widget.asset.isMotionPhoto && (widget.loopOverride ?? ref.read(appConfigProvider).viewer.loopVideo);
     final localNotifier = _notifier;
 
     await localNotifier.load(source);
-    await localNotifier.setLoop(!widget.asset.isMotionPhoto && loopVideo);
-    await localNotifier.setVolume(1);
+    if (_isActiveController(nc)) {
+      await Future.wait([localNotifier.setLoop(loopVideo), localNotifier.setVolume(1)]);
+    }
   }
 
-  void _initController(NativeVideoPlayerController nc) {
-    if (_controller != null || !mounted) {
+  void _initController(NativeVideoPlayerController nc, int generation) {
+    if (!mounted || !_mountPlayerView || !_canMountPlayer || _controller != null || generation != _playerGeneration) {
       return;
     }
 
@@ -349,10 +349,7 @@ class NativeVideoViewerState extends ConsumerState<NativeVideoViewer> with Widge
     nc.onPlaybackEnded.addListener(_onPlaybackEnded);
 
     _controller = nc;
-
-    if (widget.isCurrent) {
-      unawaited(_loadVideo());
-    }
+    unawaited(_loadVideo());
   }
 
   @override
@@ -364,18 +361,18 @@ class NativeVideoViewerState extends ConsumerState<NativeVideoViewer> with Widge
     // the view from the tree when we start a route transition, which has the side effect of properly ordering the `dispose`
     final isRouteActive = ModalRoute.of(context)?.isActive ?? true;
     final showPlayer = !isCasting && isRouteActive;
+    final playerGeneration = _playerGeneration;
 
     // Release the player while the viewer swipes: compositing its platform view
     // on every frame of a page animation is prohibitively expensive. The view is
     // remounted once the swipe settles (_scheduleMount).
     ref.listen(viewerPageScrollingProvider, (_, scrolling) {
       if (scrolling) {
-        if (_mountPlayerView) {
-          _loadTimer?.cancel();
+        if (_isVideoReady) {
           _notifier.hold();
-          _unmountPlayer();
         }
-      } else if (widget.isCurrent && !_mountPlayerView) {
+        _unmountPlayer();
+      } else {
         _scheduleMount();
       }
     });
@@ -383,13 +380,19 @@ class NativeVideoViewerState extends ConsumerState<NativeVideoViewer> with Widge
     return IgnorePointer(
       child: Stack(
         children: [
-          if (!_mountPlayerView || !_isVideoReady || widget.asset.isMotionPhoto || !showPlayer)
-            Positioned.fill(child: widget.image),
+          Positioned.fill(
+            child: Offstage(
+              offstage: _mountPlayerView && _isVideoReady && !widget.asset.isMotionPhoto && showPlayer,
+              child: widget.image,
+            ),
+          ),
           if (showPlayer) ...[
             if (_mountPlayerView)
               Visibility.maintain(
                 visible: _isVideoReady,
-                child: NativeVideoPlayerView(onViewReady: _initController),
+                child: NativeVideoPlayerView(
+                  onViewReady: (controller) => _initController(controller, playerGeneration),
+                ),
               ),
             Center(
               child: AnimatedOpacity(

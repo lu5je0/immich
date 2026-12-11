@@ -10,6 +10,7 @@ import 'package:immich_mobile/domain/models/events.model.dart';
 import 'package:immich_mobile/domain/services/timeline.service.dart';
 import 'package:immich_mobile/domain/utils/event_stream.dart';
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
+import 'package:immich_mobile/extensions/platform_extensions.dart';
 import 'package:immich_mobile/extensions/scroll_extensions.dart';
 import 'package:immich_mobile/presentation/widgets/asset_viewer/asset_details.widget.dart';
 import 'package:immich_mobile/presentation/widgets/asset_viewer/asset_stack.provider.dart';
@@ -555,7 +556,9 @@ class _AssetPageState extends ConsumerState<AssetPage> {
       );
     }
 
-    return PhotoView.customChild(
+    final gestures = PhotoViewGestureDetectorScope.of(context);
+    final prioritizePageSwipe = CurrentPlatform.isAndroid && asset.isVideo && gestures?.axis == Axis.horizontal;
+    final video = PhotoView.customChild(
       key: Key(asset.heroTag),
       childSize: asset.width != null && asset.height != null
           ? Size(asset.width!.toDouble(), asset.height!.toDouble())
@@ -575,7 +578,7 @@ class _AssetPageState extends ConsumerState<AssetPage> {
       initialScale: PhotoViewComputedScale.contained,
       tightMode: true,
       onPageBuild: _onPageBuild,
-      enablePanAlways: true,
+      enablePanAlways: !prioritizePageSwipe,
       child: NativeVideoViewer(
         key: _NativeVideoViewerKey(asset.heroTag),
         asset: asset,
@@ -584,6 +587,15 @@ class _AssetPageState extends ConsumerState<AssetPage> {
         image: Image(image: imageProvider, fit: BoxFit.contain, alignment: Alignment.center),
       ),
     );
+    if (prioritizePageSwipe) {
+      return PhotoViewGestureDetectorScope(
+        axis: Axis.horizontal,
+        touchSlopFactor: gestures!.touchSlopFactor,
+        panOnlyWhenZoomed: true,
+        child: video,
+      );
+    }
+    return video;
   }
 
   @override

@@ -93,6 +93,7 @@ class _AssetViewerState extends ConsumerState<AssetViewer> {
   late int _currentPage = widget.initialIndex;
   late int _totalAssets = ref.read(timelineServiceProvider).totalAssets;
   double? _scrollStartPixels;
+  Object? _settlingPage;
 
   StreamSubscription? _reloadSubscription;
   KeepAliveLink? _stackChildrenKeepAlive;
@@ -106,7 +107,9 @@ class _AssetViewerState extends ConsumerState<AssetViewer> {
     final maxPage = _totalAssets - 1;
     if (target >= 0 && target <= maxPage) {
       _pageController.jumpToPage(target);
-      unawaited(_onAssetChanged(target));
+      if (target != _currentPage) {
+        unawaited(_onAssetChanged(target));
+      }
     }
   }
 
@@ -149,18 +152,16 @@ class _AssetViewerState extends ConsumerState<AssetViewer> {
   // this means that the page will change when swiped half way, and may flip
   // whilst dragging.
   //
-  // Changing the page at the end of a scroll should be more robust, and allow
-  // the page to be dragged more than half way whilst keeping the current video
-  // playing, and preventing the video on the next page from becoming ready
-  // unnecessarily.
-  bool _onScrollNotification(ScrollNotification notification) {
+  // Select the new asset only once the page settles. The video player stays
+  // unmounted until both scrolling and the asset change have completed.
+  bool _onScrollNotification(ScrollNotification notification, StateController<bool> pageScrolling) {
     if (notification.depth != 0) {
       return false;
     }
 
     if (notification is ScrollStartNotification) {
       _scrollStartPixels = notification.metrics.pixels;
-      ref.read(viewerPageScrollingProvider.notifier).state = true;
+      pageScrolling.state = true;
     } else if (notification is ScrollUpdateNotification) {
       // Keep the native HDR overlay sliding in lockstep with the page swipe so
       // the current photo keeps its HDR brightness while being dragged away.
@@ -171,15 +172,31 @@ class _AssetViewerState extends ConsumerState<AssetViewer> {
       }
     } else if (notification is ScrollEndNotification) {
       _scrollStartPixels = null;
-      ref.read(viewerPageScrollingProvider.notifier).state = false;
       final page = _pageController.page?.round();
       if (page != null && page != _currentPage) {
-        unawaited(_onAssetChanged(page));
+        unawaited(_finishPageScroll(page, pageScrolling));
       } else {
+        if (_settlingPage == null) {
+          pageScrolling.state = false;
+        }
         UltraHdrSession.setSwipeOffset(0);
       }
     }
     return false;
+  }
+
+  Future<void> _finishPageScroll(int page, StateController<bool> pageScrolling) async {
+    final change = _settlingPage = Object();
+    try {
+      await _onAssetChanged(page);
+    } finally {
+      if (_settlingPage == change) {
+        _settlingPage = null;
+        if (mounted && _scrollStartPixels == null) {
+          pageScrolling.state = false;
+        }
+      }
+    }
   }
 
   void _onAssetInit(Duration timeStamp) {
@@ -201,7 +218,7 @@ class _AssetViewerState extends ConsumerState<AssetViewer> {
 
     // The viewer is closing; don't flip the current asset now. Flipping it swaps
     // the grid tile hero keys mid pop and animates the close on two tiles (#23779).
-    if (!mounted || !(ModalRoute.of(context)?.isActive ?? true)) {
+    if (!mounted || index != _currentPage || !(ModalRoute.of(context)?.isActive ?? true)) {
       return;
     }
 
@@ -266,7 +283,9 @@ class _AssetViewerState extends ConsumerState<AssetViewer> {
 
     if (index != _currentPage) {
       _pageController.jumpToPage(index);
-      unawaited(_onAssetChanged(index));
+      if (index != _currentPage) {
+        unawaited(_onAssetChanged(index));
+      }
     } else if (currentAsset is RemoteAsset && currentAsset.stackId != null && assetIndex == null) {
       final timelineAsset = timelineService.getAssetSafe(index);
       if (timelineAsset is! RemoteAsset || currentAsset.stackId != timelineAsset.stackId) {
@@ -290,6 +309,7 @@ class _AssetViewerState extends ConsumerState<AssetViewer> {
 
   @override
   Widget build(BuildContext context) {
+    final pageScrolling = ref.watch(viewerPageScrollingProvider.notifier);
     final showingControls = ref.watch(assetViewerProvider.select((s) => s.showingControls));
     final showingDetails = ref.watch(assetViewerProvider.select((s) => s.showingDetails));
     final isZoomed = ref.watch(assetViewerProvider.select((s) => s.isZoomed));
@@ -332,7 +352,7 @@ class _AssetViewerState extends ConsumerState<AssetViewer> {
         body: Stack(
           children: [
             NotificationListener<ScrollNotification>(
-              onNotification: _onScrollNotification,
+              onNotification: (notification) => _onScrollNotification(notification, pageScrolling),
               child: PhotoViewGestureDetectorScope(
                 axis: Axis.horizontal,
                 child: PageView.builder(

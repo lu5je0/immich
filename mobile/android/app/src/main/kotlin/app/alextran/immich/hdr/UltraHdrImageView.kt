@@ -11,6 +11,8 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.LruCache
 import android.view.GestureDetector
 import android.view.MotionEvent
@@ -23,8 +25,9 @@ import android.widget.OverScroller
 import androidx.annotation.RequiresApi
 import io.flutter.embedding.android.FlutterView
 import java.io.File
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.min
 
@@ -32,18 +35,30 @@ private const val FADE_IN_MS = 150L
 private const val GAIN_RAMP_MS = 800L
 private const val GAIN_RAMP_DELAY_MS = 100L
 private const val MAX_TEXTURE_DIM = 4096
+private const val MAX_BITMAP_CACHE_BYTES = 96 * 1024 * 1024
 private const val MAX_SCALE = 8f
 private const val DOUBLE_TAP_SCALE = 3f
 private const val ZOOMED_EPSILON = 1.01f
 
-object HdrBitmapStore {
-  val decodeExecutor: ExecutorService = Executors.newFixedThreadPool(2)
+@RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+private object HdrBitmapStore {
+  val decodeExecutor = ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS, LinkedBlockingQueue())
 
-  // The overlay hides during page swipes and re-shows when the page settles,
-  // so keep the last decodes around to make that instant.
-  val cache = LruCache<String, Bitmap>(2)
+  private val cache = object : LruCache<String, Bitmap>(MAX_BITMAP_CACHE_BYTES) {
+    override fun sizeOf(key: String, value: Bitmap): Int = bitmapBytes(value)
+  }
 
-  @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+  fun get(key: String): Bitmap? = cache.get(key)
+
+  fun put(key: String, bitmap: Bitmap) {
+    if (bitmapBytes(bitmap) <= MAX_BITMAP_CACHE_BYTES) {
+      cache.put(key, bitmap)
+    }
+  }
+
+  private fun bitmapBytes(bitmap: Bitmap): Int =
+    bitmap.allocationByteCount + (bitmap.gainmap?.gainmapContents?.allocationByteCount ?: 0)
+
   fun decode(context: Context, source: String, targetDim: Int): Bitmap? {
     return try {
       val decoderSource = if (source.startsWith("content:")) {
@@ -54,10 +69,14 @@ object HdrBitmapStore {
       // Default (hardware) allocator and no target color space: the gain map stays attached
       // to the bitmap and HWUI applies it when the window is in HDR color mode.
       ImageDecoder.decodeBitmap(decoderSource) { decoder, info, _ ->
-        val maxTarget = minOf(if (targetDim > 0) targetDim else MAX_TEXTURE_DIM, MAX_TEXTURE_DIM)
-        val maxSource = max(info.size.width, info.size.height)
-        if (maxTarget in 1 until maxSource) {
-          decoder.setTargetSampleSize(max(1, maxSource / maxTarget))
+        val width = info.size.width
+        val height = info.size.height
+        val longestSide = max(width, height)
+        if (longestSide > targetDim) {
+          decoder.setTargetSize(
+            (width.toLong() * targetDim / longestSide).toInt().coerceAtLeast(1),
+            (height.toLong() * targetDim / longestSide).toInt().coerceAtLeast(1),
+          )
         }
       }
     } catch (_: Throwable) {
@@ -83,11 +102,13 @@ class HdrOverlayLayout(context: Context) : FrameLayout(context) {
   var onZoomChanged: ((Boolean) -> Unit)? = null
   var onSingleTap: (() -> Unit)? = null
 
+  private val mainHandler = Handler(Looper.getMainLooper())
   private val zoomView = ZoomableHdrView(context).apply { alpha = 0f }
   private var owning = false
   private var gestureActive = false
   private var flutterView: View? = null
-  private var currentSource: String? = null
+  private var currentKey: String? = null
+  private var decodeTask: Runnable? = null
   private var generation = 0
   private var hdrAcquired = false
 
@@ -97,20 +118,20 @@ class HdrOverlayLayout(context: Context) : FrameLayout(context) {
     zoomView.onSingleTap = { onSingleTap?.invoke() }
   }
 
-  private val engaged: Boolean get() = currentSource != null && zoomView.currentBitmap != null
+  private val engaged: Boolean get() = currentKey != null && zoomView.currentBitmap != null
 
   fun setSource(source: String, targetDim: Int) {
-    val generationAtStart = ++generation
+    val decodeDimension = if (targetDim > 0) min(targetDim, MAX_TEXTURE_DIM) else MAX_TEXTURE_DIM
+    val key = "$source|$decodeDimension"
     zoomView.translationX = 0f
-    if (currentSource == source && zoomView.currentBitmap != null) {
-      // clear() released HDR mode; re-showing the same bitmap must re-acquire it.
-      display(zoomView.currentBitmap!!)
+    if (currentKey == key && (zoomView.currentBitmap != null || decodeTask != null)) {
       return
     }
-    currentSource = source
+    cancelDecode()
+    val generationAtStart = ++generation
+    currentKey = key
 
-    val key = "$source|$targetDim"
-    val cached = HdrBitmapStore.cache.get(key)
+    val cached = HdrBitmapStore.get(key)
     if (cached != null) {
       zoomView.setImage(cached)
       display(cached)
@@ -120,26 +141,40 @@ class HdrOverlayLayout(context: Context) : FrameLayout(context) {
     zoomView.animate().cancel()
     zoomView.alpha = 0f
     zoomView.clearImage()
-    HdrBitmapStore.decodeExecutor.execute {
-      val bitmap = HdrBitmapStore.decode(context, source, targetDim) ?: return@execute
-      HdrBitmapStore.cache.put(key, bitmap)
-      post {
-        if (generation == generationAtStart && currentSource == source) {
+    val task = Runnable {
+      val bitmap = HdrBitmapStore.decode(context, source, decodeDimension)
+      mainHandler.post {
+        // ImageDecoder may finish after the page changes or the overlay detaches.
+        if (generation != generationAtStart) {
+          bitmap?.recycle()
+          return@post
+        }
+        decodeTask = null
+        if (bitmap != null) {
+          HdrBitmapStore.put(key, bitmap)
           zoomView.setImage(bitmap)
           display(bitmap)
         }
       }
     }
+    decodeTask = task
+    HdrBitmapStore.decodeExecutor.execute(task)
+  }
+
+  private fun cancelDecode() {
+    decodeTask?.let { HdrBitmapStore.decodeExecutor.remove(it) }
+    decodeTask = null
   }
 
   fun clear() {
-    if (currentSource == null) return
+    if (currentKey == null) return
     generation++
-    currentSource = null
+    currentKey = null
+    cancelDecode()
     zoomView.animate().cancel()
     zoomView.alpha = 0f
     zoomView.translationX = 0f
-    zoomView.resetZoom()
+    zoomView.clearImage()
     releaseHdrIfNeeded()
   }
 
@@ -355,18 +390,17 @@ class ZoomableHdrView(context: Context) : View(context) {
 
   fun setImage(image: Bitmap) {
     gainAnimator?.cancel()
+    gainAnimator = null
     bitmap = image
     suppMatrix.reset()
     updateBaseMatrix()
   }
 
   fun clearImage() {
-    cancelFling()
-    zoomAnimator?.cancel()
     gainAnimator?.cancel()
+    gainAnimator = null
     bitmap = null
     resetZoom()
-    invalidate()
   }
 
   // Gradually brightens the highlights by animating the exponent applied to the

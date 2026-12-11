@@ -162,9 +162,7 @@ class VideoPlayerNotifier extends StateNotifier<VideoPlayerState> {
     unawaited(pause());
   }
 
-  /// True if [hold] captured an actively playing state.
-  bool get wasHeldPlaying =>
-      _holdStatus == VideoPlaybackStatus.playing || _holdStatus == VideoPlaybackStatus.buffering;
+  bool get isHeld => _holdStatus != null;
 
   /// Restores playback to the status before [hold] was called.
   void release() {
@@ -223,7 +221,7 @@ class VideoPlayerNotifier extends StateNotifier<VideoPlayerState> {
     }
 
     state = state.copyWith(
-      position: Duration(milliseconds: playbackInfo.position),
+      position: isHeld ? state.position : Duration(milliseconds: playbackInfo.position),
       duration: Duration(milliseconds: videoInfo.duration),
       status: status,
     );

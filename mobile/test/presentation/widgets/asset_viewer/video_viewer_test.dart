@@ -2,9 +2,12 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/domain/models/asset/base_asset.model.dart';
 import 'package:immich_mobile/presentation/widgets/asset_viewer/video_viewer.widget.dart';
+import 'package:immich_mobile/providers/asset_viewer/ultra_hdr.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/storage.provider.dart';
+import 'package:immich_mobile/widgets/photo_view/photo_view.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:native_video_player/native_video_player.dart';
 
@@ -68,5 +71,61 @@ void main() {
     final source = await pumpViewer(tester, local);
 
     expect(source, isNull);
+  });
+
+  testWidgets('a new swipe cancels a scheduled video mount until the page settles again', (tester) async {
+    await tester.pumpTestWidget(
+      context,
+      NativeVideoViewer(asset: local, isCurrent: true, image: const SizedBox()),
+      overrides: [storageRepositoryProvider.overrideWithValue(storage)],
+      expectSettle: false,
+    );
+    final container = ProviderScope.containerOf(tester.element(find.byType(NativeVideoViewer)));
+    final scrolling = container.read(viewerPageScrollingProvider.notifier);
+
+    await tester.pump(const Duration(milliseconds: 150));
+    scrolling.state = true;
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byType(NativeVideoPlayerView, skipOffstage: false), findsNothing);
+
+    scrolling.state = false;
+    await tester.pump(const Duration(milliseconds: 210));
+    expect(find.byType(NativeVideoPlayerView, skipOffstage: false), findsOneWidget);
+
+    scrolling.state = true;
+    await tester.pump();
+    expect(find.byType(NativeVideoPlayerView, skipOffstage: false), findsNothing);
+  }, variant: const TargetPlatformVariant({TargetPlatform.linux}));
+
+  testWidgets('a fast single-finger swipe moves the gallery from a fitted video', (tester) async {
+    final pages = PageController();
+    addTearDown(pages.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PageView(
+          controller: pages,
+          children: const [
+            PhotoViewGestureDetectorScope(
+              axis: Axis.horizontal,
+              panOnlyWhenZoomed: true,
+              child: PhotoView.customChild(
+                childSize: Size(1920, 1080),
+                child: ColoredBox(color: Colors.black),
+              ),
+            ),
+            ColoredBox(color: Colors.red),
+          ],
+        ),
+      ),
+    );
+
+    final touch = await tester.startGesture(const Offset(750, 250));
+    await touch.moveBy(const Offset(-100, 0));
+    await touch.moveBy(const Offset(-530, 0));
+    await touch.up();
+    await tester.pumpAndSettle();
+
+    expect(pages.page, 1);
   });
 }
